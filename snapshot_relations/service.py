@@ -18,9 +18,10 @@ from .store import Error, MAX_INT, MIN_KEY, RELATIONS, Store, encode
 FRAME = 32768
 FIELDS = {
     'begin': ('', ''), 'abort': ('', ''), 'status': ('', ''), 'collect': ('', ''),
-    'outcome': ('slot', ''), 'commit': ('', 'slot step'),
+    'outcome': ('slot', ''), 'commit': ('', 'slot step'), 'pending': ('', ''),
     'get': ('relation key', ''), 'delete': ('relation key', ''),
     'put': ('relation key row', ''), 'scan': ('relation lower upper limit', 'cursor'),
+    'suspend': ('slot step review', ''), 'approve': ('token', ''), 'abandon': ('token', ''),
 }
 
 
@@ -54,6 +55,31 @@ def unique_object(pairs):
     if len(result) != len(pairs):
         raise Error('INVALID_JSON')
     return result
+
+
+def token(value):
+    if (not isinstance(value, str) or len(value) != 32
+            or any(char not in '0123456789abcdef' for char in value)):
+        raise Error('INVALID_TOKEN')
+    return value
+
+
+def review_pairs(value):
+    if not isinstance(value, list) or len(value) > 32:
+        raise Error('INVALID_REVIEW')
+    pairs = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {'relation', 'key'}:
+            raise Error('INVALID_REVIEW')
+        if item['relation'] not in RELATIONS:
+            raise Error('INVALID_RELATION')
+        pair = item['relation'], integer(item['key'])
+        if pair in seen:
+            raise Error('INVALID_REVIEW')
+        seen.add(pair)
+        pairs.append(pair)
+    return pairs
 
 
 def invalid_constant(_):
@@ -121,6 +147,13 @@ class Session:
             return self.store.collect(self.db)
         if op == 'outcome':
             return self.store.outcome(self.db, integer(message['slot'], 1, 32))
+        if op == 'pending':
+            return dict(pending=self.store.pending_info(self.db))
+        if op == 'approve':
+            return self.store.approve(self.db, token(message['token']))
+        if op == 'abandon':
+            self.store.abandon(self.db, token(message['token']))
+            return {}
         view = self.view
         if view is None:
             raise Error('NO_TRANSACTION')
@@ -136,6 +169,15 @@ class Session:
                 step = integer(message['step'], 1)
             try:
                 return self.store.commit(self.db, view, slot, step)
+            finally:
+                self.close()
+        if op == 'suspend':
+            slot = integer(message['slot'], 1, 32)
+            step = integer(message['step'], 1)
+            review = review_pairs(message['review'])
+            try:
+                return self.store.suspend(self.db, view, slot, step, review,
+                                          secrets.token_hex(16))
             finally:
                 self.close()
         relation = message['relation']

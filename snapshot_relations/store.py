@@ -68,6 +68,12 @@ class Store:
                                           step INTEGER NOT NULL, seq INTEGER NOT NULL, writes TEXT NOT NULL);
                     COMMIT;
                 ''')
+            if 'pending' not in schema:
+                # Directories written before pending approval existed gain the table in place.
+                db.execute('''CREATE TABLE pending(id INTEGER PRIMARY KEY CHECK(id=1),
+                    token TEXT NOT NULL, slot INTEGER NOT NULL, step INTEGER NOT NULL,
+                    snapshot INTEGER NOT NULL, writes TEXT NOT NULL, review TEXT NOT NULL,
+                    state TEXT NOT NULL, seq INTEGER)''')
             seq, keys, versions = self.state(db)
             actual = db.execute('SELECT (SELECT count(*) FROM heads), (SELECT count(*) FROM history), '
                                 '(SELECT coalesce(max(seq),0) FROM history)').fetchone()
@@ -80,6 +86,7 @@ class Store:
             if invalid or actual != (keys, versions, seq) or not (
                     0 <= keys <= KEY_LIMIT and keys <= versions <= VERSION_LIMIT):
                 raise Error('CORRUPT_METADATA')
+            self.check_pending(db, seq)
 
     @contextmanager
     def connection(self):
@@ -89,6 +96,36 @@ class Store:
             yield db
         finally:
             db.close()
+
+    @staticmethod
+    def check_pending(db, seq):
+        rows = db.execute('SELECT token,slot,step,snapshot,writes,review,state,seq '
+                          'FROM pending').fetchall()
+        if len(rows) > 1:
+            raise Error('CORRUPT_METADATA')
+        if not rows:
+            return
+        token, slot, step, snapshot, writes, review, state, pseq = rows[0]
+        sound = (isinstance(token, str) and len(token) == 32 and
+                 type(slot) is int and 1 <= slot <= 32 and
+                 type(step) is int and step >= 1 and
+                 type(snapshot) is int and 0 <= snapshot <= seq and
+                 isinstance(writes, str) and isinstance(review, str) and
+                 state in ('pending', 'approved', 'abandoned', 'conflict') and
+                 (pseq is None or type(pseq) is int and 1 <= pseq <= seq) and
+                 (state == 'approved') == (pseq is not None))
+        if sound:
+            try:
+                json.loads(writes)
+                json.loads(review)
+            except ValueError:
+                sound = False
+        if sound and state == 'pending':
+            # A live pending record always sits exactly one step past its slot receipt.
+            prior = db.execute('SELECT step FROM receipts WHERE slot=?', (slot,)).fetchone()
+            sound = (prior[0] if prior else 0) == step - 1
+        if not sound:
+            raise Error('CORRUPT_METADATA')
 
     @staticmethod
     def state(db):
@@ -192,6 +229,10 @@ class Store:
                     return dict(slot=slot, step=step, sequence=prior[1], replayed=True)
                 if step != last + 1:
                     raise Error('INVALID_STEP')
+                pending = self.pending_record(db)
+                if (pending is not None and pending['state'] == 'pending'
+                        and pending['slot'] == slot and pending['step'] == step):
+                    raise Error('SLOT_PENDING')
                 seq, keys, versions = self.state(db)
                 new_keys = 0
                 for (rel, key), _ in entries:
@@ -214,6 +255,113 @@ class Store:
             if self.barrier:
                 self.barrier('after_commit')
             return dict(slot=slot, step=step, sequence=seq, replayed=False)
+
+    @staticmethod
+    def pending_record(db):
+        row = db.execute('SELECT token,slot,step,snapshot,writes,review,state,seq '
+                         'FROM pending WHERE id=1').fetchone()
+        if row is None:
+            return None
+        token, slot, step, snapshot, writes, review, state, seq = row
+        return dict(token=token, slot=slot, step=step, snapshot=snapshot, writes=writes,
+                    review=review, state=state, sequence=seq)
+
+    def suspend(self, db, view, slot, step, review, token):
+        with self.gate:
+            if view.deadline <= time.monotonic():
+                raise Error('TX_EXPIRED')
+            if not view.writes:
+                raise Error('EMPTY_WRITE_SET')
+            record = self.pending_record(db)
+            if record is not None and record['state'] == 'pending':
+                raise Error('PENDING_EXISTS')
+            entries = sorted(view.writes.items())
+            canonical = encode([[rel, key, body] for (rel, key), body in entries])
+            frozen = []
+            for rel, key in review:
+                row, version = self.get(db, view, rel, key)
+                frozen.append([rel, key, row, version])
+            with self.writing(db):
+                prior = db.execute('SELECT step FROM receipts WHERE slot=?', (slot,)).fetchone()
+                if step != (prior[0] if prior else 0) + 1:
+                    raise Error('INVALID_STEP')
+                db.execute("INSERT OR REPLACE INTO pending VALUES(1,?,?,?,?,?,?,'pending',NULL)",
+                           (token, slot, step, view.snapshot, canonical, encode(frozen)))
+                if self.barrier:
+                    self.barrier('suspend_partial')
+            if self.barrier:
+                self.barrier('suspend_durable')
+            return dict(slot=slot, step=step, token=token)
+
+    def pending_info(self, db):
+        with self.gate:
+            record = self.pending_record(db)
+            if record is None or record['state'] != 'pending':
+                return None
+            review = [dict(relation=rel, key=key, row=row, version=version)
+                      for rel, key, row, version in json.loads(record['review'])]
+            return dict(slot=record['slot'], step=record['step'],
+                        token=record['token'], review=review)
+
+    def approve(self, db, token):
+        with self.gate:
+            record = self.pending_record(db)
+            if record is None:
+                raise Error('NO_PENDING')
+            if record['token'] != token:
+                raise Error('PENDING_MISMATCH')
+            if record['state'] == 'approved':
+                return dict(slot=record['slot'], step=record['step'],
+                            sequence=record['sequence'], replayed=True)
+            if record['state'] != 'pending':
+                raise Error('NO_PENDING')
+            entries = json.loads(record['writes'])
+            conflict = False
+            with self.writing(db):
+                heads = {}
+                for rel, key, _ in entries:
+                    found = db.execute('SELECT seq FROM heads WHERE rel=? AND k=?',
+                                       (rel, key)).fetchone()
+                    heads[rel, key] = found[0] if found else None
+                if any(head is not None and head > record['snapshot'] for head in heads.values()):
+                    conflict = True
+                    db.execute("UPDATE pending SET state='conflict' WHERE id=1")
+                else:
+                    seq, keys, versions = self.state(db)
+                    new_keys = sum(head is None for head in heads.values())
+                    if (keys + new_keys > KEY_LIMIT or
+                            versions + len(entries) > VERSION_LIMIT or seq == MAX_INT):
+                        raise Error('CAPACITY')
+                    seq += 1
+                    for index, (rel, key, body) in enumerate(entries):
+                        db.execute('INSERT INTO history VALUES(?,?,?,?)',
+                                   (rel, key, seq, None if body is None else encode(body)))
+                        db.execute('INSERT OR REPLACE INTO heads VALUES(?,?,?)', (rel, key, seq))
+                        if index == 0 and self.barrier:
+                            self.barrier('approve_partial')
+                    db.execute('UPDATE state SET seq=?, keys=?, versions=?',
+                               (seq, keys + new_keys, versions + len(entries)))
+                    db.execute('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?)',
+                               (record['slot'], record['step'], seq, record['writes']))
+                    db.execute("UPDATE pending SET state='approved', seq=? WHERE id=1", (seq,))
+            if conflict:
+                raise Error('WRITE_CONFLICT')
+            if self.barrier:
+                self.barrier('approve_durable')
+            return dict(slot=record['slot'], step=record['step'], sequence=seq, replayed=False)
+
+    def abandon(self, db, token):
+        with self.gate:
+            record = self.pending_record(db)
+            if record is None:
+                raise Error('NO_PENDING')
+            if record['token'] != token:
+                raise Error('PENDING_MISMATCH')
+            if record['state'] != 'pending':
+                raise Error('NO_PENDING')
+            with self.writing(db):
+                db.execute("UPDATE pending SET state='abandoned' WHERE id=1")
+            return {}
 
     def collect(self, db):
         with self.gate:
