@@ -46,12 +46,15 @@ class Client:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def close(self):
         self.replies.close()
         if self.socket is not None:
             self.socket.close()
         else:
             self.writer.close()
+
+    def __exit__(self, *_):
+        self.close()
 
     def raw(self, request):
         if self.socket is None:
@@ -92,7 +95,8 @@ def ready_line(fd, label, timeout=8):
 
 class Service:
     """Direct child, reaped exclusively by wait4, including on failure."""
-    def __init__(self, db, mode, *, test_stage=None, lifetime=60, connections=8):
+    def __init__(self, db, mode, *, test_stage=None, lifetime=60, connections=8,
+                 shared=False, extra_env=None):
         db = Path(db).resolve()
         self.clients = []
         child_pairs = []
@@ -109,16 +113,30 @@ class Service:
                     actions.append((os.POSIX_SPAWN_DUP2, fd, target))
                     child_fds.append(fd)
         endpoint = {'port': 0} if mode == 'tcp' else {'pipes': child_pairs}
-        command = (CLI + ['serve', '--db', str(db), *endpoint_args(endpoint)]
-                   if mode == 'tcp' and test_stage is None and lifetime == 60 else
-                   [PYTHON, '-B', '-m', 'tests.fault_service', str(db), json.dumps(endpoint),
-                    test_stage or '-', str(lifetime)])
+        serve_args = ['serve', '--db', str(db)]
+        if mode == 'tcp':
+            serve_args.extend(endpoint_args(endpoint))
+        if shared:
+            serve_args.append('--shared')
+        normal_command = CLI + serve_args
+        fault_endpoint = dict(endpoint)
+        if shared:
+            fault_endpoint['shared'] = True
+        fault_command = [PYTHON, '-B', '-m', 'tests.fault_service', str(db),
+                         json.dumps(fault_endpoint), test_stage or '-', str(lifetime)]
+        command = (normal_command
+                   if mode == 'tcp' and test_stage is None and lifetime == 60
+                   else fault_command)
+        child_env = dict(os.environ)
+        if extra_env:
+            child_env.update(extra_env)
         read_fd, write_fd = os.pipe()
         self.fd = read_fd
         self.pid = None
         self.rss = None
+        self.shared = shared
         try:
-            self.pid = os.posix_spawn(PYTHON, command, os.environ, file_actions=actions + [
+            self.pid = os.posix_spawn(PYTHON, command, child_env, file_actions=actions + [
                 (os.POSIX_SPAWN_DUP2, write_fd, 1), (os.POSIX_SPAWN_CLOSE, read_fd),
                 (os.POSIX_SPAWN_CLOSE, write_fd)])
         except BaseException:
@@ -175,6 +193,10 @@ class Service:
         return code
 
 
-def rejected(db, mode):
-    return subprocess.run(CLI + ['serve', '--db', str(db), '--port', '0'],
+def rejected(db, mode, *, shared=False, extra_args=()):
+    command = CLI + ['serve', '--db', str(db), '--port', '0']
+    if shared:
+        command.append('--shared')
+    command.extend(extra_args)
+    return subprocess.run(command,
                           capture_output=True, text=True, timeout=8)

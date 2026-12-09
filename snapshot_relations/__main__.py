@@ -31,13 +31,22 @@ def main():
     server = commands.add_parser('serve')
     server.add_argument('--db', required=True)
     server.add_argument('--port', type=int, default=0)
+    server.add_argument('--mode', choices=('exclusive', 'shared'), default='exclusive',
+                        help='exclusive (default): one process per data directory; '
+                             'shared: allow multiple explicitly-enabled processes to '
+                             'serve the same directory and history')
+    server.add_argument('--shared', action='store_true',
+                        help='alias for --mode shared: dual-process mode with a shared '
+                             'directory lock; conflicts with an exclusive holder')
+    server.add_argument('--dual', action='store_true', help='alias for --shared')
     commands.add_parser('client').add_argument('--port', type=int, required=True)
     args = parser.parse_args()
     if not (0 if args.command == 'serve' else 1) <= args.port <= 65535:
         parser.error('invalid port')
     try:
         if args.command == 'serve':
-            serve(args.db, args.port)
+            shared = args.mode == 'shared' or args.shared or args.dual
+            serve(args.db, args.port, shared=shared)
         else:
             client(args.port)
     except (Error, OSError, sqlite3.Error) as exc:

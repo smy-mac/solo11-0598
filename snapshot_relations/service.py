@@ -89,7 +89,7 @@ class Session:
 
     def close(self):
         if self.view is not None:
-            self.store.release(self.view)
+            self.store.release(self.view, self.db)
             self.view = None
 
     def signature(self, relation, lower, upper, key):
@@ -279,22 +279,28 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 @contextmanager
-def open_store(path, *, barrier=None, lifetime=60):
+def open_store(path, *, barrier=None, lifetime=60, shared=False):
     path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with (path.parent / '.snapshot-relations.lock').open('ab') as lock:
+    lock_path = path.parent / '.snapshot-relations.lock'
+    with lock_path.open('ab') as lock:
+        # Exclusive mode (default) takes LOCK_EX: any second opener is refused.
+        # Explicit --shared takes LOCK_SH: several shared processes may coexist,
+        # but an exclusive opener and a shared opener always conflict, so the
+        # later comer in either direction gets DIRECTORY_BUSY.
+        lock_flags = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, lock_flags)
         except BlockingIOError:
             raise Error('DIRECTORY_BUSY') from None
         # Reject aliases through hard links, which could bypass the directory lock.
         if path.exists() and path.stat().st_nlink != 1:
             raise Error('DATABASE_HAS_ALIASES')
-        yield Store(path, barrier, lifetime)
+        yield Store(path, barrier, lifetime, shared=shared)
 
 
-def serve(path, port, *, barrier=None, lifetime=60):
-    with open_store(path, barrier=barrier, lifetime=lifetime) as store:
+def serve(path, port, *, barrier=None, lifetime=60, shared=False):
+    with open_store(path, barrier=barrier, lifetime=lifetime, shared=shared) as store:
         stopping = False
 
         def stop(*_):

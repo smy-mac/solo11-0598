@@ -1,10 +1,12 @@
 """Logical MVCC over short SQLite transactions."""
 import json
+import os
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 MIN_KEY = -(1 << 63)
 MAX_INT = (1 << 63) - 1
@@ -32,7 +34,7 @@ class View:
 
 
 class Store:
-    def __init__(self, path, barrier=None, lifetime=60):
+    def __init__(self, path, barrier=None, lifetime=60, shared=False):
         self.path = path
         self.gate = threading.Lock()
         self.views = set()
@@ -41,6 +43,12 @@ class Store:
         self.poisoned = False
         self.barrier = barrier
         self.lifetime = lifetime
+        # Dual-process mode: another process may open the same directory in
+        # --shared mode. Active logical snapshots are registered in SQLite so
+        # every process's collector respects views held by the others.
+        self.shared = shared
+        self.pid = os.getpid()
+        self.start_ticks = self.process_start_ticks(self.pid)
         with self.connection() as db:
             app = db.execute('PRAGMA application_id').fetchone()[0]
             version = db.execute('PRAGMA user_version').fetchone()[0]
@@ -80,6 +88,58 @@ class Store:
             if invalid or actual != (keys, versions, seq) or not (
                     0 <= keys <= KEY_LIMIT and keys <= versions <= VERSION_LIMIT):
                 raise Error('CORRUPT_METADATA')
+            if shared:
+                # Added lazily so databases created by the exclusive build open
+                # directly in shared mode without any format migration.
+                db.execute('''CREATE TABLE IF NOT EXISTS shared_views(
+                    token TEXT PRIMARY KEY,
+                    snapshot INTEGER NOT NULL,
+                    pid INTEGER NOT NULL,
+                    start_ticks INTEGER NOT NULL DEFAULT 0)''')
+                db.execute('DELETE FROM shared_views WHERE pid=? AND start_ticks=?',
+                           (self.pid, self.start_ticks))
+
+    @staticmethod
+    def process_start_ticks(pid):
+        try:
+            stat = Path(f'/proc/{pid}/stat').read_text()
+        except OSError:
+            return 0
+        cut = stat.rfind(')')
+        if cut < 0:
+            return 0
+        fields = stat[cut + 1:].split()  # first field is state (field 3)
+        try:
+            return int(fields[19])      # starttime is field 22
+        except (IndexError, ValueError):
+            return 0
+
+    def pid_is_alive(self, pid, start_ticks):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        if start_ticks:
+            return self.process_start_ticks(pid) == start_ticks
+        return True
+
+    def prune_shared_views(self, db):
+        """Drop registry rows of processes that exited (including SIGKILL).
+
+        A dead peer's views vanish with its process; its registry rows must not
+        hold back collection. PID plus /proc start time also rejects recycled
+        PIDs. No transaction/connection timeout is waited for.
+        """
+        if not self.shared:
+            return
+        rows = db.execute('SELECT token,pid,start_ticks FROM shared_views').fetchall()
+        stale = [token for token, pid, start in rows
+                 if not self.pid_is_alive(pid, start)]
+        if stale:
+            db.execute('DELETE FROM shared_views WHERE token IN (%s)'
+                       % ','.join('?' * len(stale)), stale)
 
     @contextmanager
     def connection(self):
@@ -101,23 +161,38 @@ class Store:
         with self.gate:
             view = View(self.state(db)[0], time.monotonic() + self.lifetime, token)
             self.views.add(view)
+            if self.shared:
+                db.execute('INSERT INTO shared_views(token,snapshot,pid,start_ticks) '
+                           'VALUES(?,?,?,?)',
+                           (token, view.snapshot, self.pid, self.start_ticks))
             return view
 
-    def release(self, view):
+    def release(self, view, db=None):
         with self.gate:
             self.views.discard(view)
+            if self.shared and db is not None:
+                db.execute('DELETE FROM shared_views WHERE token=?', (view.token,))
 
-    def active(self):
+    def active(self, db=None):
         # Called under the gate. An expired view cannot return another read result.
         now = time.monotonic()
         expired = {view for view in self.views if view.deadline <= now}
         self.views.difference_update(expired)
+        if self.shared and db is not None:
+            for view in expired:
+                db.execute('DELETE FROM shared_views WHERE token=?', (view.token,))
+            self.prune_shared_views(db)
         return sorted(view.snapshot for view in self.views)
+
+    def shared_snapshots(self, db):
+        return sorted(row[0] for row in db.execute('SELECT snapshot FROM shared_views'))
 
     def status(self, db):
         with self.gate:
             snapshot, keys, versions = self.state(db)
-            return dict(snapshot=snapshot, keys=keys, versions=versions, views=self.active(),
+            local = self.active(db)
+            views = self.shared_snapshots(db) if self.shared else local
+            return dict(snapshot=snapshot, keys=keys, versions=versions, views=views,
                         writable=not self.poisoned, collection=self.progress)
 
     @staticmethod
@@ -207,18 +282,26 @@ class Store:
                                (rel, key, seq, None if body is None else encode(body)))
                     db.execute('INSERT OR REPLACE INTO heads VALUES(?,?,?)', (rel, key, seq))
                     if index == 0 and self.barrier:
-                        self.barrier('partial_sql')
+                        self.barrier('partial_sql', slot=slot, step=step)
                 db.execute('UPDATE state SET seq=?, keys=?, versions=?',
                            (seq, keys + new_keys, versions + len(entries)))
                 db.execute('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?)', (slot, step, seq, canonical))
             if self.barrier:
-                self.barrier('after_commit')
+                self.barrier('after_commit', slot=slot, step=step)
             return dict(slot=slot, step=step, sequence=seq, replayed=False)
 
     def collect(self, db):
         with self.gate:
-            views = self.active()
-            frontier = views[0] if views else self.state(db)[0]
+            local_views = self.active(db)
+            if self.shared:
+                # The frontier must cover snapshots registered by every live
+                # peer process, not just the views of this process.
+                peer_views = self.shared_snapshots(db)
+                views = peer_views
+                frontier = views[0] if views else self.state(db)[0]
+            else:
+                views = local_views
+                frontier = views[0] if views else self.state(db)[0]
             with self.writing(db):
                 if self.cursor is None:
                     heads = db.execute('SELECT rel,k FROM heads ORDER BY rel,k LIMIT 65').fetchall()

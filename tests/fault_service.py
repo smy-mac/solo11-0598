@@ -6,8 +6,15 @@ import sys
 import threading
 from types import SimpleNamespace
 
+from snapshot_relations import store as store_module
 from snapshot_relations.service import Handler, open_store, serve
 from snapshot_relations.store import Error, encode
+
+# Test-only budget shrink hooks (the production CLI never reads these).
+if os.environ.get('SR_TEST_KEY_LIMIT'):
+    store_module.KEY_LIMIT = int(os.environ['SR_TEST_KEY_LIMIT'])
+if os.environ.get('SR_TEST_VERSION_LIMIT'):
+    store_module.VERSION_LIMIT = int(os.environ['SR_TEST_VERSION_LIMIT'])
 
 
 class PipeSocket:
@@ -45,17 +52,21 @@ def run_handler(pair, server):
 
 def main(path, spec, phase, lifetime):
     endpoint = json.loads(spec)
+    barrier_slot = os.environ.get('SR_BARRIER_SLOT')
+    barrier_slot = int(barrier_slot) if barrier_slot else None
 
-    def barrier(current):
-        if current == phase:
-            print(json.dumps({'barrier': current}), flush=True)
+    def barrier(current, **context):
+        if current == phase and (barrier_slot is None or context.get('slot') == barrier_slot):
+            print(json.dumps({'barrier': current, **context}), flush=True)
             while True:
                 signal.pause()
 
     if 'pipes' not in endpoint:
-        serve(path, 0, barrier=barrier, lifetime=float(lifetime))
+        serve(path, 0, barrier=barrier, lifetime=float(lifetime),
+              shared=bool(endpoint.get('shared')))
         return
-    with open_store(path, barrier=barrier, lifetime=float(lifetime)) as store:
+    with open_store(path, barrier=barrier, lifetime=float(lifetime),
+                    shared=bool(endpoint.get('shared'))) as store:
         stopped = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         server = SimpleNamespace(store=store)
